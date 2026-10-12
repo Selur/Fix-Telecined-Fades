@@ -1,12 +1,13 @@
 #include "Shared.hpp"
+#include <immintrin.h>
 
-auto VS_CC fixfadesGetFrame_AVX_FMA(int n, int activationReason, void **instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi)->const VSFrameRef * {
-	auto d = reinterpret_cast<FixFadesData *>(*instanceData);
+auto VS_CC fixfadesGetFrame_AVX_FMA(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi)->const VSFrame * {
+	auto d = reinterpret_cast<FixFadesData *>(instanceData);
 	if (activationReason == arInitial)
 		vsapi->requestFrameFilter(n, d->node, frameCtx);
 	else if (activationReason == arAllFramesReady) {
 		auto src = vsapi->getFrameFilter(n, d->node, frameCtx);
-		auto fi = d->vi->format;
+		auto fi = &d->vi->format;
 		auto height = vsapi->getFrameHeight(src, 0);
 		auto width = vsapi->getFrameWidth(src, 0);
 		auto dst = vsapi->newVideoFrame(fi, width, height, src, core);
@@ -17,7 +18,7 @@ auto VS_CC fixfadesGetFrame_AVX_FMA(int n, int activationReason, void **instance
 			auto dstp = reinterpret_cast<float **>(alloca(height * sizeof(void *)));
 			auto TopFieldSum = 0., BottomFieldSum = 0., CurrentBaseColor = d->color[plane];
 			constexpr auto BitMask = (0xFFFFFFFFFFFFFFFFull >> 3) << 3;
-			auto WidthMod8 = width & BitMask;
+			auto WidthMod8 = static_cast<int>(width & BitMask);
 			auto FieldPixelCount = static_cast<int64_t>(width) * height / 2;
 			auto Initialize = [&]() {
 				auto src_stride = vsapi->getStride(src, plane) / sizeof(float);
@@ -30,9 +31,6 @@ auto VS_CC fixfadesGetFrame_AVX_FMA(int n, int activationReason, void **instance
 			auto GetNormalizedDifference = [&]() {
 				return std::abs(TopFieldSum - BottomFieldSum) / FieldPixelCount;
 			};
-			auto CopyToDestinationFrame = [&]() {
-				std::memcpy(dstp[0], srcp[0], width * height * sizeof(float));
-			};
 			auto CopyLine = [&](auto y) {
 				std::memcpy(dstp[y], srcp[y], width * sizeof(float));
 			};
@@ -42,7 +40,7 @@ auto VS_CC fixfadesGetFrame_AVX_FMA(int n, int activationReason, void **instance
 				for (auto x = WidthMod8; x < width; ++x)
 					dstp[y][x] = static_cast<float>((srcp[y][x] - CurrentBaseColor) * ReferenceSum / FieldSum + CurrentBaseColor);
 				for (auto x = 0; x < WidthMod8; x += 8) {
-					auto &&YMM0 = _mm256_sub_ps(reinterpret_cast<const __m256 &>(srcp[y][x]), YMMCurrentBaseColor);
+					auto &&YMM0 = _mm256_sub_ps(_mm256_load_ps(&srcp[y][x]), YMMCurrentBaseColor);
 					_mm256_store_ps(&dstp[y][x], _mm256_fmadd_ps(YMM0, YMMFieldReference, YMMCurrentBaseColor));
 				}
 			};
@@ -53,13 +51,16 @@ auto VS_CC fixfadesGetFrame_AVX_FMA(int n, int activationReason, void **instance
 					for (auto x = WidthMod8; x < width; ++x)
 						FieldSum += srcp[y][x];
 					for (auto x = 0; x < WidthMod8; x += 8)
-						YMMField = _mm256_add_ps(reinterpret_cast<const __m256 &>(srcp[y][x]), YMMField);
+						YMMField = _mm256_add_ps(_mm256_load_ps(&srcp[y][x]), YMMField);
 				};
 				auto YMMToFieldSum = [&]() {
 					auto Offset = CurrentBaseColor * FieldPixelCount;
+					alignas(32) float Top[8], Bottom[8];
+					_mm256_store_ps(Top, YMMTopField);
+					_mm256_store_ps(Bottom, YMMBottomField);
 					for (auto i = 0; i < 8; ++i) {
-						TopFieldSum += reinterpret_cast<float *>(&YMMTopField)[i];
-						BottomFieldSum += reinterpret_cast<float *>(&YMMBottomField)[i];
+						TopFieldSum += Top[i];
+						BottomFieldSum += Bottom[i];
 					}
 					TopFieldSum -= Offset;
 					BottomFieldSum -= Offset;
@@ -79,36 +80,25 @@ auto VS_CC fixfadesGetFrame_AVX_FMA(int n, int activationReason, void **instance
 					else
 						ProcessLine(y, BottomFieldSum, MeanSum);
 			};
+			// Scales one field to ReferenceSum and copies the other one; with an odd height the top field has one line more.
+			auto MatchField = [&](auto ReferenceSum) {
+				auto ScaleTop = ReferenceSum != TopFieldSum;
+				auto FieldSum = ScaleTop ? TopFieldSum : BottomFieldSum;
+				for (auto y = ScaleTop ? 0 : 1; y < height; y += 2)
+					ProcessLine(y, FieldSum, ReferenceSum);
+				for (auto y = ScaleTop ? 1 : 0; y < height; y += 2)
+					CopyLine(y);
+			};
 			auto FixFadesMode1 = [&]() {
-				auto MinSum = std::min(TopFieldSum, BottomFieldSum);
-				if (MinSum == TopFieldSum)
-					for (auto y = 1; y < height; y += 2) {
-						ProcessLine(y, BottomFieldSum, MinSum);
-						CopyLine(y - 1);
-					}
-				else
-					for (auto y = 0; y < height; y += 2) {
-						ProcessLine(y, TopFieldSum, MinSum);
-						CopyLine(y + 1);
-					}
+				MatchField(std::min(TopFieldSum, BottomFieldSum));
 			};
 			auto FixFadesMode2 = [&]() {
-				auto MaxSum = std::max(TopFieldSum, BottomFieldSum);
-				if (MaxSum == TopFieldSum)
-					for (auto y = 1; y < height; y += 2) {
-						ProcessLine(y, BottomFieldSum, MaxSum);
-						CopyLine(y - 1);
-					}
-				else
-					for (auto y = 0; y < height; y += 2) {
-						ProcessLine(y, TopFieldSum, MaxSum);
-						CopyLine(y + 1);
-					}
+				MatchField(std::max(TopFieldSum, BottomFieldSum));
 			};
 			Initialize();
 			FixFadesPrepare();
 			if (GetNormalizedDifference() < d->threshold)
-				CopyToDestinationFrame();
+				CopyPlane(dstp, srcp, width, height);
 			else
 				switch (d->mode) {
 				case 0:

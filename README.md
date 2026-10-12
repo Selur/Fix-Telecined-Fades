@@ -25,11 +25,20 @@ clip = core.ftf.FixFades(clip, mode=0, threshold=0.002, color=[0.0, 0.0, 0.0], o
 
 * color: Base color of the fade, default is `[0.0, 0.0, 0.0]`(black).
 
-* opt: Call the fastest possible functions if `opt=True`, else call the C++ functions.
+* opt: Call the fastest possible functions if `opt=True`, else call the C++ functions. The AVX/FMA functions exist on x86 only and are used when the CPU supports both.
+
+## VapourSynth API 4
+This fork targets the VapourSynth API 4 (R55 and newer, required since R80). The namespace, the function and its arguments are unchanged.
+
+Wheels for Windows x64, Linux x86_64 and macOS arm64 are attached to the GitHub releases:
+```
+pip install vapoursynth_ftf-<version>-py3-none-<platform>.whl
+```
+The wheel puts the plugin into `site-packages/vapoursynth/plugins`, where VapourSynth autoloads it.
 
 ## Building from sources
-You need [The Meson Build System](http://mesonbuild.com/) installed.
+You need [The Meson Build System](http://mesonbuild.com/) installed; an assembler is no longer needed. Without system VapourSynth headers the vendored API 4 headers in `include/vapoursynth` are used.
 ```
-$ cd /path/to/src/root && mkdir build && cd build && meson --buildtype release .. && ninja
-# ninja install
+$ meson setup build --buildtype release && ninja -C build
+$ python3 test/test_ftf.py build/libfixtelecinedfades.so
 ```

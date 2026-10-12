@@ -30,3 +30,8 @@
 
 # Distribution / packaging
 build/
+
+# Python
+__pycache__/
+dist/
+wheelhouse/

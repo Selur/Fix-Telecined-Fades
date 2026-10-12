@@ -1,54 +1,27 @@
 #pragma once
+#include "Shared.hpp"
+
+#if FTF_X86 && defined(_MSC_VER)
 #include <intrin.h>
 #include <immintrin.h>
-#include <cstdint>
+#endif
 
-constexpr auto operator""_i32(unsigned long long val) {
-	return static_cast<int32_t>(val);
+// True when the CPU and the operating system support AVX and FMA3.
+inline bool CPUHasAVXFMA() {
+#if !FTF_X86
+	return false;
+#elif defined(_MSC_VER)
+	int Registers[4] = { 0, 0, 0, 0 };
+	__cpuid(Registers, 1);
+	const auto ecx = Registers[2];
+	const bool fma3 = !!(ecx & (1 << 12));
+	// OSXSAVE and AVX, then the OS has to save the YMM state.
+	if (!((ecx & (1 << 27)) && (ecx & (1 << 28))))
+		return false;
+	const bool avx = ((_xgetbv(0) & 0x6) == 0x6);
+	return avx && fma3;
+#else
+	__builtin_cpu_init();
+	return __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
+#endif
 }
-
-struct CPUFeatures final {
-	bool can_run_vs = false;
-	bool sse3 = false;
-	bool ssse3 = false;
-	bool sse4_1 = false;
-	bool sse4_2 = false;
-	bool fma3 = false;
-	bool avx = false;
-	bool avx2 = false;
-	bool f16c = false;
-	bool aes = false;
-	bool movbe = false;
-	bool popcnt = false;
-	CPUFeatures() {
-		decltype(0_i32) Registers[] = { 0_i32, 0_i32, 0_i32, 0_i32 };
-		auto &eax = Registers[0];
-		auto &ebx = Registers[1];
-		auto &ecx = Registers[2];
-		auto &edx = Registers[3];
-		__cpuid(Registers, 1);
-		can_run_vs = !!(edx & (1 << 26));
-		sse3 = !!(ecx & 1);
-		ssse3 = !!(ecx & (1 << 9));
-		sse4_1 = !!(ecx & (1 << 19));
-		sse4_2 = !!(ecx & (1 << 20));
-		fma3 = !!(ecx & (1 << 12));
-		f16c = !!(ecx & (1 << 29));
-		aes = !!(ecx & (1 << 25));
-		movbe = !!(ecx & (1 << 22));
-		popcnt = !!(ecx & (1 << 23));
-		if ((ecx & (1 << 27)) && (ecx & (1 << 28))) {
-			eax = static_cast<decltype(eax + 0)>(_xgetbv(0) & 0x00000000FFFFFFFFull);
-			avx = ((eax & 0x6) == 0x6);
-			if (avx) {
-				__cpuid(Registers, 7);
-				avx2 = !!(ebx & (1 << 5));
-			}
-		}
-	}
-	CPUFeatures(const CPUFeatures &) = default;
-	CPUFeatures(CPUFeatures &&) = default;
-	auto operator=(const CPUFeatures &)->CPUFeatures & = default;
-	auto operator=(CPUFeatures &&)->CPUFeatures & = default;
-	~CPUFeatures() = default;
-};

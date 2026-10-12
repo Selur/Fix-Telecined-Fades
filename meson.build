@@ -1,67 +1,52 @@
-project('Fix Telecined Fades',
-        'cpp',
-        default_options : ['cpp_std=c++14'],
-        license : 'GPL-3.0',
-        version : '6')
+project('Fix Telecined Fades', 'cpp',
+  default_options : ['buildtype=release', 'b_ndebug=if-release', 'cpp_std=c++14'],
+  meson_version : '>=0.51.0',
+  license : 'GPL-3.0',
+  version : '6.1.0'
+)
 
-
-# Deps
-vapoursynth = dependency('vapoursynth', version : '>= 0')
-yasm = find_program('yasm')
-
-
-# Sources
-sources = [
-    'Source.cpp']
-
-sources_avxfma = [
-    'Source_AVX_FMA.cpp']
-
-sources_asm = [
-    'cpu.asm']
-
-
-# Assembler
-yasm_opts = ['-Dprivate_prefix=ftf']
-if host_machine.cpu_family() == 'x86'
-    yasm_opts += ['-DARCH_X86_64=0']
-    bits = '32'
+# Prefer system VapourSynth headers, fall back to the vendored API 4 headers.
+system_vs_dep = dependency('vapoursynth', version : '>=55', required : false)
+if system_vs_dep.found()
+  vapoursynth_dep = system_vs_dep.partial_dependency(compile_args : true, includes : true)
+else
+  vapoursynth_dep = declare_dependency(include_directories : include_directories('include/vapoursynth'))
 endif
-if host_machine.cpu_family() == 'x86_64'
-    yasm_opts += ['-DARCH_X86_64=1', '-DPIC']
-    bits = '64'
-endif
-if host_machine.system() == 'linux'
-    yasm_opts += ['-f', 'elf@0@'.format(bits)]
-endif
-if host_machine.system() == 'darwin'
-    yasm_opts += ['-f', 'macho@0@'.format(bits), '-DPREFIX']
-endif
-if host_machine.system() == 'windows'
-    yasm_opts += ['-f', 'win@0@'.format(bits)]
-endif
-yasm_opts += ['@INPUT@', '-o', '@OUTPUT@']
 
-asm_gen = generator(yasm,
-                    output : '@BASENAME@.obj',
-                    arguments : yasm_opts)
+cxx = meson.get_compiler('cpp')
+link_with = []
 
-objs_asm = asm_gen.process(sources_asm)
-
-
-# Libs
-avxfma = static_library(
-    'avxfma',
-    [sources_avxfma, objs_asm],
-    cpp_args : ['-mavx', '-mfma'],
-    dependencies : vapoursynth,
+# The AVX/FMA path exists on x86 only; Source.cpp picks it at runtime when the CPU supports both.
+if host_machine.cpu_family() in ['x86', 'x86_64']
+  avx_args = cxx.get_argument_syntax() == 'msvc' ? ['/arch:AVX'] : ['-mavx', '-mfma']
+  link_with += static_library('avxfma', 'Source_AVX_FMA.cpp',
+    cpp_args : avx_args,
+    dependencies : vapoursynth_dep,
     pic : true,
-    install : false)
+    install : false
+  )
+endif
 
-library(
-    'fixtelecinedfades',
-    [sources, objs_asm],
-    link_with : avxfma,
-    dependencies : vapoursynth,
-    install_dir : join_paths(get_option('prefix'), get_option('libdir'), 'vapoursynth'),
-    install : true)
+# VapourSynth only autoloads *.dylib on macOS, while Meson defaults to *.so for modules.
+suffix = host_machine.system() == 'darwin' ? 'dylib' : []
+
+if get_option('python_package')
+  # Same layout as the VapourSynth PyPI package autoloads from: site-packages/vapoursynth/plugins
+  py = import('python').find_installation(pure : false)
+  install_dir = join_paths(py.get_install_dir(), 'vapoursynth', 'plugins')
+else
+  libdir = join_paths(get_option('prefix'), get_option('libdir'))
+  if system_vs_dep.found()
+    libdir = system_vs_dep.get_variable(pkgconfig : 'libdir', default_value : libdir)
+  endif
+  install_dir = join_paths(libdir, 'vapoursynth')
+endif
+
+shared_module('fixtelecinedfades', 'Source.cpp',
+  link_with : link_with,
+  dependencies : vapoursynth_dep,
+  install : true,
+  install_dir : install_dir,
+  name_suffix : suffix,
+  gnu_symbol_visibility : 'hidden'
+)

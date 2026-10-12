@@ -1,19 +1,17 @@
 #include "Shared.hpp"
+#include "cpufeatures.hpp"
 
-extern auto VS_CC fixfadesGetFrame_AVX_FMA(int, int, void **, void **, VSFrameContext *, VSCore *, const VSAPI *)->const VSFrameRef *;
+#if FTF_X86
+extern auto VS_CC fixfadesGetFrame_AVX_FMA(int, int, void *, void **, VSFrameContext *, VSCore *, const VSAPI *)->const VSFrame *;
+#endif
 
-auto VS_CC fixfadesInit(VSMap *in, VSMap *out, void **instanceData, VSNode *node, VSCore *core, const VSAPI *vsapi) {
-	auto d = reinterpret_cast<FixFadesData *>(*instanceData);
-	vsapi->setVideoInfo(d->vi, 1, node);
-}
-
-auto VS_CC fixfadesGetFrame(int n, int activationReason, void **instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi)->const VSFrameRef * {
-	auto d = reinterpret_cast<FixFadesData *>(*instanceData);
+auto VS_CC fixfadesGetFrame(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi)->const VSFrame * {
+	auto d = reinterpret_cast<FixFadesData *>(instanceData);
 	if (activationReason == arInitial)
 		vsapi->requestFrameFilter(n, d->node, frameCtx);
 	else if (activationReason == arAllFramesReady) {
 		auto src = vsapi->getFrameFilter(n, d->node, frameCtx);
-		auto fi = d->vi->format;
+		auto fi = &d->vi->format;
 		auto height = vsapi->getFrameHeight(src, 0);
 		auto width = vsapi->getFrameWidth(src, 0);
 		auto dst = vsapi->newVideoFrame(fi, width, height, src, core);
@@ -50,47 +48,30 @@ auto VS_CC fixfadesGetFrame(int n, int activationReason, void **instanceData, vo
 						for (auto x = 0; x < width; ++x)
 							dstp[y][x] = static_cast<float>((srcp[y][x] - CurrentBaseColor) * MeanSum / BottomFieldSum + CurrentBaseColor);
 			};
+			// Scales one field to ReferenceSum and copies the other one; with an odd height the top field has one line more.
+			auto MatchField = [&](auto ReferenceSum) {
+				auto ScaleTop = ReferenceSum != TopFieldSum;
+				auto FieldSum = ScaleTop ? TopFieldSum : BottomFieldSum;
+				for (auto y = ScaleTop ? 0 : 1; y < height; y += 2)
+					for (auto x = 0; x < width; ++x)
+						dstp[y][x] = static_cast<float>((srcp[y][x] - CurrentBaseColor) * ReferenceSum / FieldSum + CurrentBaseColor);
+				for (auto y = ScaleTop ? 1 : 0; y < height; y += 2)
+					std::memcpy(dstp[y], srcp[y], width * sizeof(float));
+			};
 			auto FixFadesMode1 = [&]() {
-				auto MinSum = std::min(TopFieldSum, BottomFieldSum);
-				if (MinSum == TopFieldSum)
-					for (auto y = 1; y < height; y += 2)
-						for (auto x = 0; x < width; ++x) {
-							dstp[y][x] = static_cast<float>((srcp[y][x] - CurrentBaseColor) * MinSum / BottomFieldSum + CurrentBaseColor);
-							dstp[y - 1][x] = srcp[y - 1][x];
-						}
-				else
-					for (auto y = 0; y < height; y += 2)
-						for (auto x = 0; x < width; ++x) {
-							dstp[y][x] = static_cast<float>((srcp[y][x] - CurrentBaseColor) * MinSum / TopFieldSum + CurrentBaseColor);
-							dstp[y + 1][x] = srcp[y + 1][x];
-						}
+				MatchField(std::min(TopFieldSum, BottomFieldSum));
 			};
 			auto FixFadesMode2 = [&]() {
-				auto MaxSum = std::max(TopFieldSum, BottomFieldSum);
-				if (MaxSum == TopFieldSum)
-					for (auto y = 1; y < height; y += 2)
-						for (auto x = 0; x < width; ++x) {
-							dstp[y][x] = static_cast<float>((srcp[y][x] - CurrentBaseColor) * MaxSum / BottomFieldSum + CurrentBaseColor);
-							dstp[y - 1][x] = srcp[y - 1][x];
-						}
-				else
-					for (auto y = 0; y < height; y += 2)
-						for (auto x = 0; x < width; ++x) {
-							dstp[y][x] = static_cast<float>((srcp[y][x] - CurrentBaseColor) * MaxSum / TopFieldSum + CurrentBaseColor);
-							dstp[y + 1][x] = srcp[y + 1][x];
-						}
+				MatchField(std::max(TopFieldSum, BottomFieldSum));
 			};
 			auto GetNormalizedDifference = [&]() {
 				auto FieldPixelCount = static_cast<int64_t>(width) * height / 2;
 				return std::abs(TopFieldSum - BottomFieldSum) / FieldPixelCount;
 			};
-			auto CopyToDestinationFrame = [&]() {
-				std::memcpy(dstp[0], srcp[0], width * height * sizeof(float));
-			};
 			Initialize();
 			FixFadesPrepare();
 			if (GetNormalizedDifference() < d->threshold)
-				CopyToDestinationFrame();
+				CopyPlane(dstp, srcp, width, height);
 			else
 				switch (d->mode) {
 				case 0:
@@ -112,30 +93,33 @@ auto VS_CC fixfadesGetFrame(int n, int activationReason, void **instanceData, vo
 	return nullptr;
 }
 
-auto VS_CC fixfadesFree(void *instanceData, VSCore *core, const VSAPI *vsapi) {
+auto VS_CC fixfadesFree(void *instanceData, VSCore *core, const VSAPI *vsapi)->void {
 	auto d = reinterpret_cast<FixFadesData *>(instanceData);
 	delete d;
 }
 
-auto VS_CC fixfadesCreate(const VSMap *in, VSMap *out, void *userData, VSCore *core, const VSAPI *vsapi) {
+auto VS_CC fixfadesCreate(const VSMap *in, VSMap *out, void *userData, VSCore *core, const VSAPI *vsapi)->void {
 	auto d = new FixFadesData{ in, out, vsapi };
-	auto CPU = CPUFeatures{};
-	if (!d->illformed)
-		if (d->optimization && CPU.avx && CPU.fma3)
-			vsapi->createFilter(in, out, "FixFades", fixfadesInit, fixfadesGetFrame_AVX_FMA, fixfadesFree, fmParallel, 0, d, core);
-		else
-			vsapi->createFilter(in, out, "FixFades", fixfadesInit, fixfadesGetFrame, fixfadesFree, fmParallel, 0, d, core);
-	else
+	if (d->illformed) {
 		delete d;
+		return;
+	}
+	VSFilterDependency deps[] = { { d->node, rpStrictSpatial } };
+	auto GetFrame = fixfadesGetFrame;
+#if FTF_X86
+	if (d->optimization && CPUHasAVXFMA())
+		GetFrame = fixfadesGetFrame_AVX_FMA;
+#endif
+	vsapi->createVideoFilter(out, "FixFades", d->vi, GetFrame, fixfadesFree, fmParallel, deps, 1, d, core);
 }
 
-VS_EXTERNAL_API(auto) VapourSynthPluginInit(VSConfigPlugin configFunc, VSRegisterFunction registerFunc, VSPlugin *plugin) {
-	configFunc("com.deinterlace.ftf", "ftf", "Fix Telecined Fades", VAPOURSYNTH_API_VERSION, 1, plugin);
-	registerFunc("FixFades",
-		"clip:clip;"
+VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {
+	vspapi->configPlugin("com.deinterlace.ftf", "ftf", "Fix Telecined Fades", VS_MAKE_VERSION(6, 1), VAPOURSYNTH_API_VERSION, 0, plugin);
+	vspapi->registerFunction("FixFades",
+		"clip:vnode;"
 		"mode:int:opt;"
 		"threshold:float:opt;"
 		"color:float[]:opt;"
-		"opt:int:opt;"
-		, fixfadesCreate, nullptr, plugin);
+		"opt:int:opt;",
+		"clip:vnode;", fixfadesCreate, nullptr, plugin);
 }
