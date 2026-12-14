@@ -49,8 +49,9 @@ def expect_error(fn, msg):
 
 def fields(top, bottom, width=64, height=32, fmt=vs.GRAYS):
     """A frame whose top field (even lines) is `top` and bottom field (odd lines) is `bottom`."""
-    t = core.std.BlankClip(width=width, height=height // 2, format=fmt, length=1, color=[top] * (1 if fmt == vs.GRAYS else 3))
-    b = core.std.BlankClip(width=width, height=height // 2, format=fmt, length=1, color=[bottom] * (1 if fmt == vs.GRAYS else 3))
+    n = core.get_video_format(fmt).num_planes
+    t = core.std.BlankClip(width=width, height=height // 2, format=fmt, length=1, color=[top] * n)
+    b = core.std.BlankClip(width=width, height=height // 2, format=fmt, length=1, color=[bottom] * n)
     return core.std.Interleave([t, b]).std.DoubleWeave(tff=True)[0].std.SetFieldBased(0)
 
 
@@ -104,7 +105,47 @@ def main():
     col, _ = rows(out, plane=2)
     check(close(col, [0.3] * 32), "RGBS with base colour 0.1: every plane corrected")
 
-    expect_error(lambda: core.ftf.FixFades(core.std.BlankClip(format=vs.YUV420P8)), "integer input rejected")
+    # Integer input: the float algorithm in integer units. Limited range: luma black is 16 << (bits - 8).
+    def ifields(top, bottom, fmt, width=64, height=32, full=False):
+        c = fields(top, bottom, width, height, fmt)
+        return core.std.SetFrameProps(c, _Range=1 if full else 0)
+
+    src8 = ifields(100, 80, vs.GRAY8)
+    for mode, expected in ((0, [90] * 32), (1, [80] * 32), (2, [100] * 32)):
+        col, _ = rows(core.ftf.FixFades(src8, mode=mode))
+        check(col == expected, "GRAY8 limited, mode %d: %s" % (mode, expected[:2]))
+    src16 = ifields(40000, 20000, vs.GRAY16, full=True)
+    col, _ = rows(core.ftf.FixFades(src16, mode=0))
+    check(col == [30000] * 32, "GRAY16 full range, mode 0: both fields at the mean")
+    col, _ = rows(core.ftf.FixFades(ifields(100, 80, vs.GRAY8), mode=0, color=[(80 - 16) / 219.0]))
+    check(col == [90, 80] * 16, "GRAY8, base colour = darker field: its sum is 0, it stays, the other moves halfway")
+    same8 = ifields(100, 100, vs.GRAY8, width=21, height=10)
+    _, out = rows(core.ftf.FixFades(same8))
+    _, ref = rows(same8)
+    check(out == ref, "integer, equal fields: frame copied unchanged")
+
+    # every integer kernel tier of this CPU gives the bytes of the C++ path (opt=0)
+    tiers = []
+    for opt in (2, 3):
+        try:
+            core.ftf.FixFades(src8, opt=opt)
+            tiers.append(opt)
+        except vs.Error:
+            pass
+    print("integer SIMD tiers on this CPU: %s" % tiers)
+    for fmt, top, bottom in ((vs.GRAY8, 120, 70), (vs.GRAY10, 700, 300), (vs.GRAY16, 50000, 21000)):
+        for width, height in ((64, 32), (21, 11), (45, 6)):
+            c = ifields(top, bottom, fmt, width=width, height=height + height % 2)
+            if height % 2:
+                c = core.std.Crop(c, bottom=1)
+            for mode in (0, 1, 2):
+                _, ref = rows(core.ftf.FixFades(c, mode=mode, opt=0))
+                for opt in [1] + tiers:
+                    _, got = rows(core.ftf.FixFades(c, mode=mode, opt=opt))
+                    check(got == ref, "%s %dx%d mode %d: opt=%d equals opt=0"
+                          % (core.get_video_format(fmt).name, width, c.height, mode, opt))
+    expect_error(lambda: core.ftf.FixFades(src8, opt=7), "unknown opt rejected for integer input")
+    expect_error(lambda: core.ftf.FixFades(core.std.BlankClip(format=vs.YUV420P10).resize.Point(format=vs.YUV420PH)), "half float rejected")
     expect_error(lambda: core.ftf.FixFades(src, mode=3), "mode 3 rejected")
     expect_error(lambda: core.ftf.FixFades(src, threshold=-1.0), "negative threshold rejected")
     expect_error(lambda: core.ftf.FixFades(src, color=[0.0, 0.0]), "colour count != plane count rejected")

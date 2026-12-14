@@ -18,6 +18,17 @@
 #define FTF_X86 0
 #endif
 
+// Row kernels of the integer path: exact row sums and the per-pixel scaling round(x * k + o), clamped to 0..peak.
+struct IntegerKernels {
+	uint64_t (*sum8)(const uint8_t *row, int width);
+	uint64_t (*sum16)(const uint16_t *row, int width);
+	void (*scale8)(const uint8_t *src, uint8_t *dst, int width, float k, float o, float peak);
+	void (*scale16)(const uint16_t *src, uint16_t *dst, int width, float k, float o, float peak);
+};
+
+// opt: 0 C++, 1 fastest, 2 SSE2, 3 NEON; false when this CPU or build lacks the tier.
+bool SelectIntegerKernels(int64_t opt, IntegerKernels *kernels);
+
 struct FixFadesData final {
 	const VSAPI *vsapi = nullptr;
 	VSNode *node = nullptr;
@@ -27,14 +38,19 @@ struct FixFadesData final {
 	double threshold = 0.;
 	double color[3] = { 0., 0., 0. };
 	bool optimization = false;
+	int64_t opt = 1;
+	IntegerKernels kernels = {};
 	FixFadesData(const VSMap *in, VSMap *out, const VSAPI *api) {
 		vsapi = api;
 		auto err = 0;
 		auto InputColorChannelCount = vsapi->mapNumElements(in, "color");
 		node = vsapi->mapGetNode(in, "clip", 0, nullptr);
 		vi = vsapi->getVideoInfo(node);
-		if (!vsh::isConstantVideoFormat(vi) || vi->format.sampleType != stFloat || vi->format.bitsPerSample < 32) {
-			vsapi->mapSetError(out, "FixFades: input clip must be single precision fp, with constant dimensions.");
+		const auto &f = vi->format;
+		const bool flt = f.sampleType == stFloat && f.bitsPerSample == 32;
+		const bool integer = f.sampleType == stInteger && f.bitsPerSample >= 8 && f.bitsPerSample <= 16;
+		if (!vsh::isConstantVideoFormat(vi) || !(flt || integer)) {
+			vsapi->mapSetError(out, "FixFades: input clip must be 8-16 bit integer or single precision fp, with constant dimensions.");
 			illformed = true;
 			return;
 		}
@@ -63,9 +79,15 @@ struct FixFadesData final {
 			for (auto i = 0; i < vi->format.numPlanes; ++i)
 				color[i] = vsapi->mapGetFloat(in, "color", i, nullptr);
 		}
-		optimization = !!vsapi->mapGetInt(in, "opt", 0, &err);
+		opt = vsapi->mapGetInt(in, "opt", 0, &err);
 		if (err)
-			optimization = true;
+			opt = 1;
+		optimization = opt != 0;
+		if (integer && !SelectIntegerKernels(opt, &kernels)) {
+			vsapi->mapSetError(out, "FixFades: opt is not supported by this CPU or build!");
+			illformed = true;
+			return;
+		}
 	}
 	FixFadesData(FixFadesData &&) = delete;
 	FixFadesData(const FixFadesData &) = delete;

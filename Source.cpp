@@ -1,6 +1,8 @@
 #include "Shared.hpp"
 #include "cpufeatures.hpp"
 
+extern auto VS_CC fixfadesGetFrameInteger(int, int, void *, void **, VSFrameContext *, VSCore *, const VSAPI *)->const VSFrame *;
+
 #if FTF_X86
 extern auto VS_CC fixfadesGetFrame_AVX_FMA(int, int, void *, void **, VSFrameContext *, VSCore *, const VSAPI *)->const VSFrame *;
 #endif
@@ -110,11 +112,13 @@ auto VS_CC fixfadesCreate(const VSMap *in, VSMap *out, void *userData, VSCore *c
 	if (d->optimization && CPUHasAVXFMA())
 		GetFrame = fixfadesGetFrame_AVX_FMA;
 #endif
+	if (d->vi->format.sampleType == stInteger)
+		GetFrame = fixfadesGetFrameInteger;
 	vsapi->createVideoFilter(out, "FixFades", d->vi, GetFrame, fixfadesFree, fmParallel, deps, 1, d, core);
 }
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {
-	vspapi->configPlugin("com.deinterlace.ftf", "ftf", "Fix Telecined Fades", VS_MAKE_VERSION(6, 1), VAPOURSYNTH_API_VERSION, 0, plugin);
+	vspapi->configPlugin("com.deinterlace.ftf", "ftf", "Fix Telecined Fades", VS_MAKE_VERSION(6, 2), VAPOURSYNTH_API_VERSION, 0, plugin);
 	vspapi->registerFunction("FixFades",
 		"clip:vnode;"
 		"mode:int:opt;"

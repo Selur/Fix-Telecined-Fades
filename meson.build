@@ -2,7 +2,7 @@ project('Fix Telecined Fades', 'cpp',
   default_options : ['buildtype=release', 'b_ndebug=if-release', 'cpp_std=c++14'],
   meson_version : '>=0.51.0',
   license : 'GPL-3.0',
-  version : '6.1.1'
+  version : '6.2.0'
 )
 
 # Prefer system VapourSynth headers, fall back to the vendored API 4 headers.
@@ -15,14 +15,21 @@ endif
 
 cxx = meson.get_compiler('cpp')
 link_with = []
+# Separate multiply and add, so the C++ and SIMD kernels of the integer path give the same bytes.
+add_project_arguments(cxx.get_supported_arguments('-ffp-contract=off'), language : 'cpp')
 
 # The AVX/FMA path exists on x86 only; Source.cpp picks it at runtime when the CPU supports both.
 if host_machine.cpu_family() in ['x86', 'x86_64']
   avx_args = cxx.get_argument_syntax() == 'msvc' ? ['/arch:AVX'] : ['-mavx', '-mfma']
+  # clang-cl takes MSVC syntax but, unlike cl, needs FMA enabled explicitly
+  if cxx.get_id() == 'clang-cl'
+    avx_args += '-mfma'
+  endif
   link_with += static_library('avxfma', 'Source_AVX_FMA.cpp',
     cpp_args : avx_args,
     dependencies : vapoursynth_dep,
     pic : true,
+    gnu_symbol_visibility : 'hidden',
     install : false
   )
 endif
@@ -42,7 +49,7 @@ else
   install_dir = join_paths(libdir, 'vapoursynth')
 endif
 
-shared_module('fixtelecinedfades', 'Source.cpp',
+shared_module('fixtelecinedfades', ['Source.cpp', 'Integer.cpp'],
   link_with : link_with,
   dependencies : vapoursynth_dep,
   install : true,

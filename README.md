@@ -14,7 +14,8 @@ clip = core.ftf.FixFades(clip, mode=0, threshold=0.002, color=[0.0, 0.0, 0.0], o
 ```
 
 ## Options
-* clip: Clip to be processed.
+* clip: Clip to be processed: 8-16 bit integer or 32 bit float.
+  Integer clips are processed directly, without a conversion to float and back. `threshold` and `color` keep their float scale; they are mapped to integer units like zimg converts between integer and float: limited range (luma black at 16, neutral chroma at 128, scaled to the bit depth) unless `_Range` (or the older `_ColorRange`) says full range; RGB is always full range. The result matches the float round trip within one step; a field whose sum relative to the base colour is 0 is copied instead of producing NaN.
 
 * mode: could be `0` (default), `1`, or `2`.
   * 0: Adjust the brightness of both fields to match the average brightness of 2 fields.
@@ -23,9 +24,10 @@ clip = core.ftf.FixFades(clip, mode=0, threshold=0.002, color=[0.0, 0.0, 0.0], o
 
 * threshold: Threshold for the average difference per pixel, on a scale of `0.0` - `1.0`, but could go beyond `1.0`, the frame will remain untouched if the average difference between 2 fields goes below this value.
 
-* color: Base color of the fade, default is `[0.0, 0.0, 0.0]`(black).
+* color: Base color of the fade, default is `[0.0, 0.0, 0.0]`(black), in float units also for integer clips.
 
 * opt: Call the fastest possible functions if `opt=True`, else call the C++ functions. The AVX/FMA functions exist on x86 only and are used when the CPU supports both.
+  For integer clips the kernels are C++, SSE2 (x86) and NEON (arm64), all with the same output; `opt=2` (SSE2) and `opt=3` (NEON) force one, and a tier the CPU or build lacks is an error.
 
 ## VapourSynth API 4
 This fork targets the VapourSynth API 4 (R55 and newer, required since R80). The namespace, the function and its arguments are unchanged.
